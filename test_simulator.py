@@ -11,6 +11,7 @@ from simulator import (
     discover_videos,
     floor_to_clip_boundary,
     parse_coordinate_text,
+    parse_ocr_utc_time,
     parse_archive_timestamp,
     parse_archive_start,
     quote_concat_path,
@@ -142,13 +143,40 @@ class SimulatorTests(unittest.TestCase):
         self.assertIn("crop=iw:ih*0.22:0:0,scale=1800:-1", command)
 
     def test_parse_coordinate_text_handles_merged_overlay_ocr(self):
-        coordinate = parse_coordinate_text(
-            "LAKE_WINS04122d5231.8N17256d2428.8E2026-03-0805:09:26UTC"
-        )
+        text = "LAKE_WINS04122d5231.8N17256d2428.8E2026-03-0805:09:26UTC"
+        coordinate = parse_coordinate_text(text)
 
         self.assertIsNotNone(coordinate)
         self.assertAlmostEqual(coordinate["lat"], 22.8755, places=4)
         self.assertAlmostEqual(coordinate["lon"], 172.94133333333335, places=4)
+        self.assertEqual(parse_ocr_utc_time(text), "2026-03-08T05:09:26")
+
+    def test_parse_coordinate_text_handles_missing_second_decimal(self):
+        coordinate = parse_coordinate_text(
+            "LAKE_WINS04122d5234.7N17256d24072E2026-03-0323:28:59UTC"
+        )
+
+        self.assertIsNotNone(coordinate)
+        self.assertAlmostEqual(coordinate["lat"], 22.876305555555557, places=4)
+        self.assertAlmostEqual(coordinate["lon"], 172.93533333333335, places=4)
+
+    def test_parse_coordinate_text_handles_colon_and_extra_direction_letter(self):
+        coordinate = parse_coordinate_text(
+            "LAKE_WINS03122d52:45.8HN17256d2421.6E2026-03-0609:12:32UTC"
+        )
+
+        self.assertIsNotNone(coordinate)
+        self.assertAlmostEqual(coordinate["lat"], 22.87938888888889, places=4)
+        self.assertAlmostEqual(coordinate["lon"], 172.93933333333334, places=4)
+
+    def test_parse_coordinate_text_handles_colon_decimal_seconds(self):
+        coordinate = parse_coordinate_text(
+            "LAKE_WINS04122d5245:1HN17256d24216E2026-03-0609:13:05UTC"
+        )
+
+        self.assertIsNotNone(coordinate)
+        self.assertAlmostEqual(coordinate["lat"], 22.879194444444445, places=4)
+        self.assertAlmostEqual(coordinate["lon"], 172.93933333333334, places=4)
 
 
 if __name__ == "__main__":
