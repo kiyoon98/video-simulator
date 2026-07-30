@@ -1,0 +1,13 @@
+flatbuffers==25.12.19
+numpy==2.5.0
+onnxruntime==1.27.0
+opencv-python==4.13.0.92
+packaging==26.2
+pillow==12.2.0
+protobuf==7.35.1
+pyclipper==1.4.0
+PyYAML==6.0.3
+rapidocr-onnxruntime==1.4.4
+shapely==2.1.2
+six==1.17.0
+tqdm==4.68.3

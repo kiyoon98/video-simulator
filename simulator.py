@@ -16,11 +16,13 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 
 VIDEO_EXTENSIONS = {
@@ -34,9 +36,58 @@ VIDEO_EXTENSIONS = {
     ".mts",
     ".m2ts",
 }
+CAMERAS = ("01", "02", "03", "04")
+HLS_JS_VERSION = "1.6.16"
+HLS_JS_CDN_URL = f"https://cdn.jsdelivr.net/npm/hls.js@{HLS_JS_VERSION}/dist/hls.min.js"
+HLS_JS_PATH = Path(__file__).resolve().parent / "static" / "hls.min.js"
 
 OCR_ENGINE = None
 OCR_LOCK = threading.Lock()
+ARCHIVE_INDEX_CACHE: dict[tuple[str, str, str, str], tuple[dt.datetime, ...]] = {}
+ARCHIVE_INDEX_LOCK = threading.Lock()
+
+ARCHIVE_SOURCE_PRESETS = {
+    "lake_win": {
+        "label": "lake_win",
+        "base_url": "http://10.2.10.158:8041/media/em_data/lake_win",
+        "file_prefix": "JJR-102283_stream",
+        "time_suffix": "16",
+        "minute_offset": 0,
+        "clip_minutes": 5,
+        "filename_mode": "fixed",
+    },
+    "pharostar": {
+        "label": "pharostar",
+        "base_url": "http://10.2.10.158:8041/media/em_data/pharostar",
+        "file_prefix": "JJR-131066_stream",
+        "time_suffix": "45",
+        "minute_offset": 0,
+        "clip_minutes": 5,
+        "filename_mode": "fixed",
+    },
+    "seibu": {
+        "label": "seibu",
+        "base_url": "http://10.2.10.158:8041/media/em_data/seibu",
+        "file_prefix": "JJR-151069_stream",
+        "time_suffix": "26",
+        "minute_offset": 3,
+        "clip_minutes": 5,
+        "filename_mode": "fixed",
+    },
+    "lake_aurora": {
+        "label": "LAKE_AURORA",
+        "base_url": (
+            "http://10.2.10.158:8041/media/em_data2/Carrier/"
+            "LAKE_AURORA_20260204_20260514_decrypted/cam"
+        ),
+        "file_prefix": "LAKE_AURORA_stream",
+        "time_suffix": "19",
+        "minute_offset": 0,
+        "clip_minutes": 5,
+        "filename_mode": "indexed",
+    },
+}
+DEFAULT_ARCHIVE_SOURCE_KEY = "lake_win"
 
 
 @dataclass(frozen=True)
@@ -63,7 +114,9 @@ class ArchiveConfig:
     file_prefix: str
     time_suffix: str
     clip_minutes: int
-    clip_count: int
+    clip_count: int | None
+    minute_offset: int = 0
+    filename_mode: str = "fixed"
 
 
 def discover_videos(source: Path) -> list[Path]:
@@ -116,29 +169,261 @@ def write_concat_urls(
     return concat_file
 
 
+def archive_base_url_for_time(archive: ArchiveConfig, timestamp: dt.datetime) -> str:
+    base = archive.base_url.rstrip("/")
+    path_parts = [part for part in urlparse(base).path.split("/") if part]
+    if path_parts and re.fullmatch(r"20\d{2}_decrypted", path_parts[-1]):
+        return base
+    if any(part.endswith("_decrypted") for part in path_parts):
+        return f"{base}/{timestamp:%Y}"
+    return f"{base}/{timestamp:%Y}_decrypted"
+
+
 def build_archive_url(archive: ArchiveConfig, camera: str, start: dt.datetime) -> str:
     if camera not in {"01", "02", "03", "04"}:
         raise ValueError("camera must be one of 01, 02, 03, 04")
 
-    base = archive.base_url.rstrip("/")
+    base = archive_base_url_for_time(archive, start)
     month = start.strftime("%m")
     day = start.strftime("%d")
     hour = start.strftime("%H")
-    stamp = f"{start:%y%m%d_%H%M}{archive.time_suffix}"
+    if archive.filename_mode == "indexed":
+        stamp = start.strftime("%y%m%d_%H%M%S")
+    else:
+        stamp = f"{start:%y%m%d_%H%M}{archive.time_suffix}"
     filename = f"{archive.file_prefix}{camera}_{stamp}.mp4"
     return f"{base}/{month}/{day}/{hour}/{filename}"
 
 
+def archive_available_date_range(archive: ArchiveConfig) -> tuple[dt.date | None, dt.date | None]:
+    match = re.search(r"_(20\d{6})_(20\d{6})_decrypted(?:/|$)", urlparse(archive.base_url).path)
+    if not match:
+        return None, None
+    return (
+        dt.datetime.strptime(match.group(1), "%Y%m%d").date(),
+        dt.datetime.strptime(match.group(2), "%Y%m%d").date(),
+    )
+
+
+def fetch_indexed_archive_day(
+    archive: ArchiveConfig,
+    camera: str,
+    day: dt.date,
+) -> tuple[dt.datetime, ...]:
+    cache_key = (archive.base_url.rstrip("/"), archive.file_prefix, camera, day.isoformat())
+    with ARCHIVE_INDEX_LOCK:
+        cached = ARCHIVE_INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    parsed_base = urlparse(archive.base_url)
+    origin = urlunparse((parsed_base.scheme, parsed_base.netloc, "", "", "", ""))
+    query = urlencode(
+        {
+            "q": f"{archive.file_prefix}{camera}_{day:%y%m%d}",
+            "limit": 2000,
+            "sort": "path",
+        }
+    )
+    request = urllib.request.Request(
+        f"{origin}/api/search/videos?{query}",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.load(response)
+    except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"failed to read archive file index: {exc}") from exc
+
+    expected_path = f"{parsed_base.path.rstrip('/')}/{day:%Y/%m/%d}/"
+    filename_pattern = re.compile(
+        rf"^{re.escape(archive.file_prefix)}{re.escape(camera)}_(\d{{6}}_\d{{6}})\.mp4$"
+    )
+    timestamps: list[dt.datetime] = []
+    for video in payload.get("videos", []):
+        name = str(video.get("name", ""))
+        media_url = str(video.get("media_url", ""))
+        match = filename_pattern.fullmatch(name)
+        if not match:
+            continue
+        absolute_url = urljoin(f"{origin}/", media_url)
+        if not urlparse(absolute_url).path.startswith(expected_path):
+            continue
+        try:
+            timestamp = dt.datetime.strptime(match.group(1), "%y%m%d_%H%M%S")
+        except ValueError:
+            continue
+        if timestamp.date() == day:
+            timestamps.append(timestamp)
+
+    result = tuple(sorted(set(timestamps)))
+    with ARCHIVE_INDEX_LOCK:
+        ARCHIVE_INDEX_CACHE[cache_key] = result
+    return result
+
+
+def resolve_indexed_archive_timestamps(
+    archive: ArchiveConfig,
+    start: dt.datetime,
+    clip_count: int | None = None,
+) -> list[dt.datetime]:
+    available_start, available_end = archive_available_date_range(archive)
+    if available_end is not None and start.date() > available_end:
+        raise ValueError(f"archive has no files after {available_end.isoformat()}")
+
+    first_day = start.date()
+    if available_start is not None and first_day < available_start:
+        first_day = available_start
+    earliest_day = available_start or (first_day - dt.timedelta(days=1))
+    latest_day = available_end or (first_day + dt.timedelta(days=370))
+    loaded: dict[dt.date, tuple[dt.datetime, ...]] = {}
+
+    def load(day: dt.date) -> tuple[dt.datetime, ...]:
+        if day < earliest_day or day > latest_day:
+            return ()
+        if day not in loaded:
+            loaded[day] = fetch_indexed_archive_day(archive, "01", day)
+        return loaded[day]
+
+    candidate_entries: list[dt.datetime] = []
+    previous_day = first_day - dt.timedelta(days=1)
+    candidate_entries.extend(load(previous_day))
+    search_day = first_day
+    while search_day <= latest_day:
+        candidate_entries.extend(load(search_day))
+        candidate_entries.sort()
+        previous = [timestamp for timestamp in candidate_entries if timestamp <= start]
+        following = [timestamp for timestamp in candidate_entries if timestamp >= start]
+        max_clip_age = dt.timedelta(seconds=archive.clip_minutes * 60 + 5)
+        if previous and start - previous[-1] <= max_clip_age:
+            clip_start = previous[-1]
+            break
+        if following:
+            clip_start = following[0]
+            break
+        search_day += dt.timedelta(days=1)
+    else:
+        raise ValueError("no indexed archive file found at or after the selected time")
+
+    target_count = clip_count if clip_count is not None else archive.clip_count
+    if target_count is None:
+        target_count = 370 * 24 * 60 // archive.clip_minutes
+
+    timestamps = sorted(timestamp for timestamp in candidate_entries if timestamp >= clip_start)
+    next_day = max(loaded, default=clip_start.date()) + dt.timedelta(days=1)
+    empty_days = 0
+    while len(timestamps) < target_count and next_day <= latest_day:
+        day_entries = load(next_day)
+        timestamps.extend(day_entries)
+        empty_days = 0 if day_entries else empty_days + 1
+        if available_end is None and empty_days >= 7:
+            break
+        next_day += dt.timedelta(days=1)
+
+    if not timestamps:
+        raise ValueError("no indexed archive files found")
+    return timestamps[:target_count]
+
+
+def resolve_indexed_archive_neighbor(
+    archive: ArchiveConfig,
+    timestamp: dt.datetime,
+    direction: str,
+) -> dt.datetime:
+    if direction == "at":
+        return resolve_indexed_archive_timestamps(archive, timestamp, 1)[0]
+    if direction not in {"previous", "next"}:
+        raise ValueError("direction must be at, previous, or next")
+
+    available_start, available_end = archive_available_date_range(archive)
+    earliest_day = available_start or (timestamp.date() - dt.timedelta(days=370))
+    latest_day = available_end or (timestamp.date() + dt.timedelta(days=370))
+    day = timestamp.date()
+    day_step = -1 if direction == "previous" else 1
+
+    while earliest_day <= day <= latest_day:
+        entries = fetch_indexed_archive_day(archive, "01", day)
+        if direction == "previous":
+            candidates = [entry for entry in entries if entry < timestamp]
+            if candidates:
+                return candidates[-1]
+        else:
+            candidates = [entry for entry in entries if entry > timestamp]
+            if candidates:
+                return candidates[0]
+        day += dt.timedelta(days=day_step)
+
+    raise ValueError(f"no {direction} indexed archive file found")
+
+
+def resolve_transport_source(
+    archive: ArchiveConfig,
+    timestamp: dt.datetime,
+    direction: str = "at",
+) -> dict[str, object]:
+    if direction not in {"at", "previous", "next"}:
+        raise ValueError("direction must be at, previous, or next")
+
+    if archive.filename_mode == "indexed":
+        clip_start = resolve_indexed_archive_neighbor(archive, timestamp, direction)
+    else:
+        current_clip = floor_to_clip_boundary(
+            timestamp,
+            archive.clip_minutes,
+            archive.minute_offset,
+        )
+        if direction == "previous":
+            clip_start = current_clip - dt.timedelta(minutes=archive.clip_minutes)
+        elif direction == "next":
+            clip_start = current_clip + dt.timedelta(minutes=archive.clip_minutes)
+        else:
+            clip_start = current_clip
+
+    if direction == "at":
+        offset_seconds = max(0, int((timestamp - clip_start).total_seconds()))
+        position = "offset"
+    elif direction == "previous":
+        offset_seconds = 0
+        position = "end"
+    else:
+        offset_seconds = 0
+        position = "start"
+
+    return {
+        "clip_start": clip_start.isoformat(timespec="seconds"),
+        "offset_seconds": offset_seconds,
+        "position": position,
+        "urls": {
+            camera: build_archive_url(archive, camera, clip_start)
+            for camera in ("01", "02", "03", "04")
+        },
+    }
+
+
+def archive_clip_count_for_start(archive: ArchiveConfig, start: dt.datetime) -> int:
+    if archive.clip_count is not None:
+        return archive.clip_count
+    unlimited_days = 370
+    return (unlimited_days * 24 * 60 + archive.clip_minutes - 1) // archive.clip_minutes
+
+
 def build_archive_urls(archive: ArchiveConfig, camera: str, start: dt.datetime) -> list[str]:
+    if archive.filename_mode == "indexed":
+        timestamps = resolve_indexed_archive_timestamps(archive, start)
+        return [build_archive_url(archive, camera, timestamp) for timestamp in timestamps]
     return [
         build_archive_url(archive, camera, start + dt.timedelta(minutes=archive.clip_minutes * index))
-        for index in range(archive.clip_count)
+        for index in range(archive_clip_count_for_start(archive, start))
     ]
 
 
 def build_source_frame_command(archive: ArchiveConfig, camera: str, timestamp: dt.datetime) -> list[str]:
-    clip_start = floor_to_clip_boundary(timestamp, archive.clip_minutes)
-    offset_seconds = int((timestamp - clip_start).total_seconds())
+    if archive.filename_mode == "indexed":
+        clip_start = resolve_indexed_archive_timestamps(archive, timestamp, 1)[0]
+        offset_seconds = max(0, int((timestamp - clip_start).total_seconds()))
+    else:
+        clip_start = floor_to_clip_boundary(timestamp, archive.clip_minutes, archive.minute_offset)
+        offset_seconds = int((timestamp - clip_start).total_seconds())
     source_url = build_archive_url(archive, camera, clip_start)
     return [
         "ffmpeg",
@@ -205,6 +490,28 @@ def dms_to_decimal(degrees: int, minutes: int, seconds: float, direction: str) -
     return -value if direction.upper() in {"S", "W"} else value
 
 
+def parse_noisy_quoted_lat(text: str) -> tuple[float, re.Match[str]] | None:
+    match = re.search(r"(\d{2})(\d{1,2})d(\d{2})['’](\d{1,2}(?:\.\d+)?)\"?H?([NS])", text, re.I)
+    if not match:
+        return None
+    degrees = int(match.group(1))
+    minutes = int(match.group(3))
+    if degrees > 90 or minutes > 59:
+        return None
+    return dms_to_decimal(degrees, minutes, parse_ocr_seconds(match.group(4)), match.group(5)), match
+
+
+def parse_noisy_quoted_lon(text: str) -> tuple[float, re.Match[str]] | None:
+    match = re.search(r"(\d{3})(\d{2})d(\d{2})['’](\d{1,2}(?:\.\d+)?)\"?H?([EW])", text, re.I)
+    if not match:
+        return None
+    degrees = int(match.group(1))
+    minutes = int(match.group(3))
+    if degrees > 180 or minutes > 59:
+        return None
+    return dms_to_decimal(degrees, minutes, parse_ocr_seconds(match.group(4)), match.group(5)), match
+
+
 def parse_coordinate_text(text: str) -> dict[str, object] | None:
     cleaned = (
         text.replace(" ", "")
@@ -215,39 +522,47 @@ def parse_coordinate_text(text: str) -> dict[str, object] | None:
         .replace("°", "d")
     )
 
-    lat_match = re.search(r"(\d{1,3})d(\d{2})[:'’]?(\d{2,5}(?::\d+)?(?:\.\d+)?)\"?H?([NS])", cleaned, re.I)
-    if not lat_match:
-        return None
-    lat_degrees = normalize_degrees(lat_match.group(1), 90)
-    if lat_degrees is None:
-        return None
-    lat = dms_to_decimal(
-        lat_degrees,
-        int(lat_match.group(2)),
-        parse_ocr_seconds(lat_match.group(3)),
-        lat_match.group(4),
-    )
+    noisy_lat = parse_noisy_quoted_lat(cleaned)
+    if noisy_lat:
+        lat, lat_match = noisy_lat
+    else:
+        lat_match = re.search(r"(\d{1,3})d(\d{2})[:'’]?(\d{2,5}(?::\d+)?(?:\.\d+)?)\"?H?([NS])", cleaned, re.I)
+        if not lat_match:
+            return None
+        lat_degrees = normalize_degrees(lat_match.group(1), 90)
+        if lat_degrees is None:
+            return None
+        lat = dms_to_decimal(
+            lat_degrees,
+            int(lat_match.group(2)),
+            parse_ocr_seconds(lat_match.group(3)),
+            lat_match.group(4),
+        )
 
     tail = cleaned[lat_match.end() :]
-    lon_match = re.search(r"(\d{3})(\d{2})d(\d{2})[:'’]?(\d{2,4}(?::\d+)?(?:\.\d+)?)\"?H?([EW])", tail, re.I)
-    if lon_match:
-        lon_degrees_text = lon_match.group(1)
-        lon_minutes = int(lon_match.group(2))
-        lon_seconds = parse_ocr_seconds(lon_match.group(4))
-        lon_direction = lon_match.group(5)
+    noisy_lon = parse_noisy_quoted_lon(tail)
+    if noisy_lon:
+        lon, _lon_match = noisy_lon
     else:
-        lon_match = re.search(r"(\d{3})d(\d{2})[:'’]?(\d{2,5}(?::\d+)?(?:\.\d+)?)\"?H?([EW])", tail, re.I)
-        if not lon_match:
-            return None
-        lon_degrees_text = lon_match.group(1)
-        lon_minutes = int(lon_match.group(2))
-        lon_seconds = parse_ocr_seconds(lon_match.group(3))
-        lon_direction = lon_match.group(4)
+        lon_match = re.search(r"(\d{3})(\d{2})d(\d{2})[:'’]?(\d{2,4}(?::\d+)?(?:\.\d+)?)\"?H?([EW])", tail, re.I)
+        if lon_match:
+            lon_degrees_text = lon_match.group(1)
+            lon_minutes = int(lon_match.group(2))
+            lon_seconds = parse_ocr_seconds(lon_match.group(4))
+            lon_direction = lon_match.group(5)
+        else:
+            lon_match = re.search(r"(\d{3})d(\d{2})[:'’]?(\d{2,5}(?::\d+)?(?:\.\d+)?)\"?H?([EW])", tail, re.I)
+            if not lon_match:
+                return None
+            lon_degrees_text = lon_match.group(1)
+            lon_minutes = int(lon_match.group(2))
+            lon_seconds = parse_ocr_seconds(lon_match.group(3))
+            lon_direction = lon_match.group(4)
 
-    lon_degrees = normalize_degrees(lon_degrees_text, 180)
-    if lon_degrees is None:
-        return None
-    lon = dms_to_decimal(lon_degrees, lon_minutes, lon_seconds, lon_direction)
+        lon_degrees = normalize_degrees(lon_degrees_text, 180)
+        if lon_degrees is None:
+            return None
+        lon = dms_to_decimal(lon_degrees, lon_minutes, lon_seconds, lon_direction)
     return {"lat": lat, "lon": lon, "raw": text.strip()}
 
 
@@ -297,11 +612,100 @@ def read_source_location(
     raise RuntimeError(f"source coordinates not found: {last_text}")
 
 
-def parse_archive_start(date_value: str, time_value: str, clip_minutes: int) -> dt.datetime:
+def parse_archive_start(
+    date_value: str,
+    time_value: str,
+    clip_minutes: int,
+    minute_offset: int = 0,
+) -> dt.datetime:
     start = dt.datetime.strptime(f"{date_value} {time_value}", "%Y-%m-%d %H:%M")
-    if start.minute % clip_minutes != 0:
+    if (start.minute - minute_offset) % clip_minutes != 0:
+        if minute_offset:
+            raise ValueError(
+                f"time must align to a {clip_minutes}-minute boundary "
+                f"starting at minute {minute_offset:02d}"
+            )
         raise ValueError(f"time must align to a {clip_minutes}-minute boundary")
     return start
+
+
+def parse_positive_int(value: str, name: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if number < 1:
+        raise ValueError(f"{name} must be at least 1")
+    return number
+
+
+def normalize_camera_ids(values: Iterable[str] | None) -> tuple[str, ...]:
+    if values is None:
+        return CAMERAS
+    selected = set(values)
+    invalid = selected.difference(CAMERAS)
+    if invalid:
+        raise ValueError(f"invalid camera: {', '.join(sorted(invalid))}")
+    return tuple(camera for camera in CAMERAS if camera in selected)
+
+
+def archive_config_to_dict(archive: ArchiveConfig) -> dict[str, object]:
+    return {
+        "base_url": archive.base_url,
+        "file_prefix": archive.file_prefix,
+        "time_suffix": archive.time_suffix,
+        "clip_minutes": archive.clip_minutes,
+        "clip_count": archive.clip_count,
+        "clip_mode": "unlimited" if archive.clip_count is None else "count",
+        "minute_offset": archive.minute_offset,
+        "filename_mode": archive.filename_mode,
+    }
+
+
+def archive_config_from_query(query: dict[str, list[str]], default: ArchiveConfig) -> ArchiveConfig:
+    base_url = query.get("archive_base_url", [default.base_url])[0].strip()
+    file_prefix = query.get("archive_file_prefix", [default.file_prefix])[0].strip()
+    time_suffix = query.get("archive_time_suffix", [default.time_suffix])[0].strip()
+    filename_mode = query.get("archive_filename_mode", [default.filename_mode])[0].strip()
+    clip_minutes = parse_positive_int(
+        query.get("archive_clip_minutes", [str(default.clip_minutes)])[0],
+        "archive_clip_minutes",
+    )
+    try:
+        minute_offset = int(query.get("archive_minute_offset", [str(default.minute_offset)])[0])
+    except ValueError as exc:
+        raise ValueError("archive_minute_offset must be a number") from exc
+    clip_mode = query.get("archive_clip_mode", ["count" if default.clip_count is not None else "unlimited"])[0]
+    if clip_mode == "unlimited":
+        clip_count = None
+    else:
+        clip_count_default = default.clip_count if default.clip_count is not None else 288
+        clip_count = parse_positive_int(
+            query.get("archive_clip_count", [str(clip_count_default)])[0],
+            "archive_clip_count",
+        )
+
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("archive_base_url must be an http or https URL")
+    if not file_prefix:
+        raise ValueError("archive_file_prefix is required")
+    if not re.fullmatch(r"\d{2}", time_suffix) or int(time_suffix) > 59:
+        raise ValueError("archive_time_suffix must be two digits from 00 to 59")
+    if minute_offset < 0 or minute_offset >= clip_minutes:
+        raise ValueError("archive_minute_offset must be between 0 and archive_clip_minutes - 1")
+    if filename_mode not in {"fixed", "indexed"}:
+        raise ValueError("archive_filename_mode must be fixed or indexed")
+
+    return ArchiveConfig(
+        base_url=base_url,
+        file_prefix=file_prefix,
+        time_suffix=time_suffix,
+        clip_minutes=clip_minutes,
+        clip_count=clip_count,
+        minute_offset=minute_offset,
+        filename_mode=filename_mode,
+    )
 
 
 def parse_archive_timestamp(value: str) -> dt.datetime:
@@ -313,9 +717,15 @@ def parse_archive_timestamp(value: str) -> dt.datetime:
     raise ValueError("timestamp must use YYYY-MM-DDTHH:MM:SS")
 
 
-def floor_to_clip_boundary(value: dt.datetime, clip_minutes: int) -> dt.datetime:
-    minute = value.minute - (value.minute % clip_minutes)
-    return value.replace(minute=minute, second=0, microsecond=0)
+def floor_to_clip_boundary(
+    value: dt.datetime,
+    clip_minutes: int,
+    minute_offset: int = 0,
+) -> dt.datetime:
+    midnight = value.replace(hour=0, minute=0, second=0, microsecond=0)
+    minutes_since_midnight = value.hour * 60 + value.minute
+    boundary_minutes = minutes_since_midnight - ((minutes_since_midnight - minute_offset) % clip_minutes)
+    return midnight + dt.timedelta(minutes=boundary_minutes)
 
 
 def build_ffmpeg_command(
@@ -411,40 +821,106 @@ def build_ffmpeg_command(
 def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | None = None) -> str:
     safe_title = html.escape(title)
     controls = ""
+    default_source_json = "{}"
+    source_presets_json = "{}"
     if archive_enabled:
-        clip_minutes = archive.clip_minutes if archive else 5
+        if archive is None:
+            raise ValueError("archive config is required when archive mode is enabled")
+        default_source_json = json.dumps(archive_config_to_dict(archive), ensure_ascii=False)
+        source_presets_json = json.dumps(ARCHIVE_SOURCE_PRESETS, ensure_ascii=False)
+        safe_base_url = html.escape(archive.base_url, quote=True)
+        safe_file_prefix = html.escape(archive.file_prefix, quote=True)
+        safe_time_suffix = html.escape(archive.time_suffix, quote=True)
+        selected_source_key = next(
+            (
+                key
+                for key, preset in ARCHIVE_SOURCE_PRESETS.items()
+                if preset["base_url"] == archive.base_url.rstrip("/")
+                and preset["file_prefix"] == archive.file_prefix
+                and preset["time_suffix"] == archive.time_suffix
+                and preset["minute_offset"] == archive.minute_offset
+                and preset["filename_mode"] == archive.filename_mode
+            ),
+            "custom",
+        )
+        source_options = "\n".join(
+            f'            <option value="{key}"{" selected" if key == selected_source_key else ""}>{preset["label"]}</option>'
+            for key, preset in ARCHIVE_SOURCE_PRESETS.items()
+        )
+        custom_selected = " selected" if selected_source_key == "custom" else ""
+        clip_minutes = archive.clip_minutes
+        clip_mode = "unlimited" if archive.clip_count is None else "count"
+        count_checked = " checked" if clip_mode == "count" else ""
+        unlimited_checked = " checked" if clip_mode == "unlimited" else ""
+        clip_count_value = archive.clip_count if archive.clip_count is not None else 288
         hour_options = "\n".join(
             f'            <option value="{hour:02d}"{" selected" if hour == 5 else ""}>{hour:02d}</option>'
             for hour in range(24)
         )
         minute_options = "\n".join(
-            f'            <option value="{minute:02d}"{" selected" if minute == 0 else ""}>{minute:02d}</option>'
-            for minute in range(0, 60, clip_minutes)
+            f'            <option value="{minute:02d}"{" selected" if minute == archive.minute_offset else ""}>{minute:02d}</option>'
+            for minute in range(archive.minute_offset, 60, clip_minutes)
         )
         controls = f"""
       <form id="controls" class="controls">
-        <label><span>날짜</span><input id="date" name="date" type="date" value="2026-03-08" required></label>
-        <label><span>시</span>
+        <label class="source-field"><span>소스</span>
+          <select id="source-preset" name="source_preset">
+{source_options}
+            <option value="custom"{custom_selected}>직접 입력</option>
+          </select>
+        </label>
+        <label class="source-url"><span>아카이브 URL</span>
+          <input id="archive-base-url" name="archive_base_url" type="url" value="{safe_base_url}" required>
+        </label>
+        <label class="prefix-field"><span>파일 접두어</span>
+          <input id="archive-file-prefix" name="archive_file_prefix" type="text" value="{safe_file_prefix}" required>
+        </label>
+        <label class="suffix-field"><span>초 suffix</span>
+          <input id="archive-time-suffix" name="archive_time_suffix" type="text" inputmode="numeric" pattern="\\d{{2}}" maxlength="2" value="{safe_time_suffix}" required>
+        </label>
+        <label class="offset-field"><span>분 offset</span>
+          <input id="archive-minute-offset" name="archive_minute_offset" type="number" min="0" max="{archive.clip_minutes - 1}" value="{archive.minute_offset}" required>
+        </label>
+        <input id="archive-filename-mode" name="archive_filename_mode" type="hidden" value="{html.escape(archive.filename_mode, quote=True)}">
+        <label class="clip-minutes-field"><span>클립 분</span>
+          <input id="archive-clip-minutes" name="archive_clip_minutes" type="number" min="1" max="60" value="{archive.clip_minutes}" required>
+        </label>
+        <div class="clip-mode" role="group" aria-label="종료">
+          <span class="clip-mode-title">종료</span>
+          <label><input type="radio" name="archive_clip_mode" value="count"{count_checked}> 클립 수</label>
+          <label><input type="radio" name="archive_clip_mode" value="unlimited"{unlimited_checked}> 멈출 때까지</label>
+        </div>
+        <label class="clip-count-field"><span>클립 수</span>
+          <input id="archive-clip-count" name="archive_clip_count" type="number" min="1" value="{clip_count_value}" required>
+        </label>
+        <label class="date-field"><span>날짜</span><input id="date" name="date" type="date" min="2025-01-01" value="2026-03-08" required></label>
+        <label class="hour-field"><span>시</span>
           <select id="hour" name="hour">
 {hour_options}
           </select>
         </label>
-        <label><span>분</span>
+        <label class="minute-field"><span>분</span>
           <select id="minute" name="minute">
 {minute_options}
           </select>
         </label>
-        <button id="start" type="submit">4개 스트림 시작</button>
+        <button id="start" type="submit">선택 스트림 시작</button>
       </form>
 """
     players = "\n".join(
         f"""
       <section class="panel">
         <div class="panel-head">
-          <strong>Camera {camera}</strong>
+          <div class="camera-title">
+            <button class="camera-toggle active" type="button" data-camera="{camera}" title="Camera {camera} 끄기" aria-label="Camera {camera} 끄기" aria-pressed="true">⏻</button>
+            <strong>Camera {camera}</strong>
+          </div>
           <span id="status-{camera}">대기 중</span>
         </div>
-        <video id="video-{camera}" controls autoplay muted playsinline crossorigin="anonymous"></video>
+        <div class="video-wrap">
+          <video id="video-{camera}" controls autoplay muted playsinline crossorigin="anonymous"></video>
+          <div class="camera-off-message">스트림 꺼짐</div>
+        </div>
       </section>
 """
         for camera in ("01", "02", "03", "04")
@@ -485,15 +961,43 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
       width: min(1440px, 100%);
     }}
     .controls {{
+      --control-height: 38px;
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, max-content));
+      width: 100%;
+      grid-template-columns:
+        180px
+        105px
+        105px
+        minmax(150px, 0.6fr)
+        220px
+        105px
+        125px
+        130px
+        130px;
+      grid-template-areas:
+        "source url url url prefix suffix offset . ."
+        "date hour minute clipMode clipMode clipMode clipMinutes clipCount start";
       gap: 10px;
-      align-items: center;
+      align-items: end;
     }}
+    .source-field {{ grid-area: source; }}
+    .source-url {{ grid-area: url; }}
+    .prefix-field {{ grid-area: prefix; }}
+    .suffix-field {{ grid-area: suffix; }}
+    .offset-field {{ grid-area: offset; }}
+    .clip-minutes-field {{ grid-area: clipMinutes; }}
+    .clip-mode {{ grid-area: clipMode; }}
+    .clip-count-field {{ grid-area: clipCount; }}
+    .date-field {{ grid-area: date; }}
+    .hour-field {{ grid-area: hour; }}
+    .minute-field {{ grid-area: minute; }}
+    #start {{ grid-area: start; }}
     label {{
       display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
+      height: var(--control-height);
       color: #c9d3d9;
       font-size: 13px;
     }}
@@ -501,14 +1005,48 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
       white-space: nowrap;
     }}
     input, select {{
-      min-width: 130px;
-      min-height: 32px;
+      box-sizing: border-box;
+      width: 100%;
+      min-width: 0;
+      height: var(--control-height);
       border: 1px solid #42515c;
       border-radius: 6px;
       background: #0f1419;
       color: #eef2f4;
-      padding: 6px 8px;
+      padding: 0 8px;
       font: inherit;
+    }}
+    input[type="radio"] {{
+      min-width: 0;
+      min-height: 0;
+      width: 14px;
+      height: 14px;
+      padding: 0;
+    }}
+    .clip-mode {{
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      box-sizing: border-box;
+      min-width: 0;
+      height: var(--control-height);
+      margin: 0;
+      padding: 0 8px;
+      border: 1px solid #42515c;
+      border-radius: 6px;
+    }}
+    .clip-mode-title {{
+      color: #c9d3d9;
+      font-size: 13px;
+      white-space: nowrap;
+    }}
+    .clip-mode label {{
+      gap: 4px;
+      height: auto;
+      white-space: nowrap;
+    }}
+    input:disabled {{
+      opacity: 0.55;
     }}
     .timebar {{
       display: flex;
@@ -533,6 +1071,14 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
     .seekbar button {{
       min-width: 56px;
       padding: 6px 10px;
+    }}
+    #locate {{
+      margin-left: 12px;
+      border-color: #6ec6a4;
+      background: #24735c;
+    }}
+    #locate:hover {{
+      background: #2f8a6f;
     }}
     .location-panel {{
       display: none;
@@ -613,6 +1159,7 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
     }}
     .panel-head {{
       display: flex;
+      align-items: center;
       justify-content: space-between;
       gap: 10px;
       padding: 8px 10px;
@@ -623,11 +1170,56 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
       color: #eef2f4;
       font-size: 14px;
     }}
+    .camera-title {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }}
+    .camera-toggle {{
+      width: 30px;
+      min-width: 30px;
+      height: 26px;
+      padding: 0;
+      border-color: #66727a;
+      background: #273039;
+      color: #aeb8bf;
+      font-size: 16px;
+      line-height: 1;
+    }}
+    .camera-toggle.active {{
+      border-color: #63c59f;
+      background: #24735c;
+      color: white;
+    }}
+    .camera-toggle:disabled {{
+      cursor: wait;
+      opacity: 0.6;
+    }}
+    .video-wrap {{
+      position: relative;
+      aspect-ratio: 16 / 9;
+      background: #050607;
+    }}
     video {{
       width: 100%;
       aspect-ratio: 16 / 9;
       background: #050607;
       display: block;
+    }}
+    .camera-off-message {{
+      display: none;
+      position: absolute;
+      inset: 0;
+      place-items: center;
+      color: #8f9ba3;
+      font-size: 14px;
+    }}
+    .panel.camera-off video {{
+      visibility: hidden;
+    }}
+    .panel.camera-off .camera-off-message {{
+      display: grid;
     }}
     .bar {{
       display: flex;
@@ -644,26 +1236,86 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
       flex-wrap: wrap;
       gap: 8px;
       justify-content: flex-end;
+      align-items: center;
+    }}
+    .speed-group {{
+      display: flex;
+      flex-wrap: nowrap;
+      gap: 4px;
+    }}
+    .transport-speed {{
+      min-width: 58px;
+      padding: 0 9px;
+      background: #192d3b;
+      border-color: #52758c;
+    }}
+    .transport-speed:hover {{
+      background: #24485f;
+    }}
+    .transport-speed.active {{
+      border-color: #f0bd59;
+      background: #8a5a16;
+      color: #fff8e8;
+    }}
+    #pause, #play {{
+      min-width: 44px;
+      padding: 0 10px;
+      font-size: 17px;
+    }}
+    #pause.active {{
+      border-color: #f0bd59;
+      background: #8a5a16;
     }}
     button {{
       appearance: none;
       border: 1px solid #6aa9d8;
       background: #1d6fa3;
       color: white;
-      padding: 8px 12px;
+      box-sizing: border-box;
+      height: var(--control-height, 38px);
+      padding: 0 12px;
       border-radius: 6px;
       font: inherit;
       cursor: pointer;
     }}
     code {{ color: #d4e8f7; }}
+    @media (max-width: 1180px) {{
+      .controls {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-areas:
+          "source url"
+          "prefix suffix"
+          "offset date"
+          "hour minute"
+          "clipMode clipMode"
+          "clipMinutes clipCount"
+          "start start";
+      }}
+    }}
     @media (max-width: 720px) {{
-      .controls {{ grid-template-columns: 1fr 1fr; }}
-      .controls button {{ grid-column: 1 / -1; }}
+      .controls {{
+        grid-template-columns: 1fr;
+        grid-template-areas:
+          "source"
+          "url"
+          "prefix"
+          "suffix"
+          "offset"
+          "date"
+          "hour"
+          "minute"
+          "clipMode"
+          "clipMinutes"
+          "clipCount"
+          "start";
+      }}
       label {{ justify-content: space-between; }}
       .grid {{ grid-template-columns: 1fr; }}
       .location-panel {{ inset: 12px; }}
       .location-body {{ grid-template-columns: 1fr; }}
       .location-info {{ border-left: 0; border-top: 1px solid #2b363f; }}
+      .bar {{ align-items: flex-start; }}
+      .playback-actions {{ justify-content: flex-start; }}
     }}
   </style>
 </head>
@@ -682,8 +1334,8 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
         <button type="button" data-seek="-600">-10분</button>
         <button type="button" data-seek="-300">-5분</button>
         <button type="button" data-seek="-60">-1분</button>
-        <button type="button" data-seek="-5">-5초</button>
-        <button type="button" data-seek="5">+5초</button>
+        <button type="button" data-seek="-30">-30초</button>
+        <button type="button" data-seek="30">+30초</button>
         <button type="button" data-seek="60">+1분</button>
         <button type="button" data-seek="300">+5분</button>
         <button type="button" data-seek="600">+10분</button>
@@ -697,15 +1349,28 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
       </div>
       <div class="bar">
         <span id="status">연결 준비 중</span>
-        <div class="playback-actions">
-          <button id="pause" type="button">일시 정지</button>
-          <button id="play" type="button">재생</button>
+        <div class="playback-actions" aria-label="재생 속도">
+          <div class="speed-group" role="group" aria-label="역방향 배속">
+            <button class="transport-speed" type="button" data-direction="-1" data-rate="16" title="16배 역방향">16x ◀</button>
+            <button class="transport-speed" type="button" data-direction="-1" data-rate="8" title="8배 역방향">8x ◀</button>
+            <button class="transport-speed" type="button" data-direction="-1" data-rate="4" title="4배 역방향">4x ◀</button>
+            <button class="transport-speed" type="button" data-direction="-1" data-rate="2" title="2배 역방향">2x ◀</button>
+          </div>
+          <button id="pause" type="button" title="일시 정지" aria-label="일시 정지">Ⅱ</button>
+          <button id="play" type="button" title="재생" aria-label="재생">▶</button>
+          <button class="transport-speed" type="button" data-direction="1" data-rate="1" title="정상 속도">1x</button>
+          <div class="speed-group" role="group" aria-label="정방향 배속">
+            <button class="transport-speed" type="button" data-direction="1" data-rate="2" title="2배 정방향">▶ 2x</button>
+            <button class="transport-speed" type="button" data-direction="1" data-rate="4" title="4배 정방향">▶ 4x</button>
+            <button class="transport-speed" type="button" data-direction="1" data-rate="8" title="8배 정방향">▶ 8x</button>
+            <button class="transport-speed" type="button" data-direction="1" data-rate="16" title="16배 정방향">▶ 16x</button>
+          </div>
         </div>
       </div>
     </div>
   </main>
   <footer>HLS endpoints: <code>/live_01.m3u8</code> <code>/live_02.m3u8</code> <code>/live_03.m3u8</code> <code>/live_04.m3u8</code></footer>
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+  <script src="/static/hls.min.js"></script>
   <div id="location-panel" class="location-panel" aria-live="polite">
     <div class="location-head">
       <strong>선박 위치</strong>
@@ -746,8 +1411,19 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
   <script>
     const status = document.getElementById('status');
     const cameras = ['01', '02', '03', '04'];
+    const enabledCameras = new Set(cameras);
+    const DEFAULT_ARCHIVE_SOURCE = {default_source_json};
+    const ARCHIVE_SOURCE_PRESETS = {source_presets_json};
     const hlsMap = new Map();
     let simulationStart = null;
+    let lastKnownArchiveTime = null;
+    let transportMode = 'hls';
+    let transportDirection = 1;
+    let transportRate = 1;
+    let transportPaused = false;
+    let transportLoading = false;
+    let reverseTimer = null;
+    let cameraToggleLoading = false;
     let locating = false;
     let lastLocation = null;
     const mapWidth = 1000;
@@ -768,26 +1444,273 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
     }}
     function updatePlaybackTime() {{
       if (!simulationStart) return;
-      const active = cameras
+      const active = [...enabledCameras]
         .map((camera) => document.getElementById(`video-${{camera}}`))
         .find((video) => video && Number.isFinite(video.currentTime) && video.currentTime > 0);
       if (active) {{
+        lastKnownArchiveTime = new Date(simulationStart.getTime() + active.currentTime * 1000);
         document.getElementById('playback-time').textContent = formatDateTime(
-          new Date(simulationStart.getTime() + active.currentTime * 1000)
+          lastKnownArchiveTime
         );
       }}
     }}
     function currentArchiveTime() {{
       if (!simulationStart) return null;
-      const active = cameras
+      const active = [...enabledCameras]
         .map((camera) => document.getElementById(`video-${{camera}}`))
         .find((video) => video && Number.isFinite(video.currentTime) && video.currentTime >= 0);
-      const offset = active ? active.currentTime * 1000 : 0;
-      return new Date(simulationStart.getTime() + offset);
+      if (active) {{
+        lastKnownArchiveTime = new Date(simulationStart.getTime() + active.currentTime * 1000);
+      }}
+      return lastKnownArchiveTime || new Date(simulationStart);
     }}
     function timestampForApi(date) {{
       const pad = (value) => String(value).padStart(2, '0');
       return `${{date.getFullYear()}}-${{pad(date.getMonth() + 1)}}-${{pad(date.getDate())}}T${{pad(date.getHours())}}:${{pad(date.getMinutes())}}:${{pad(date.getSeconds())}}`;
+    }}
+    function updateTransportButtons() {{
+      for (const button of document.querySelectorAll('.transport-speed')) {{
+        const active = !transportPaused
+          && Number(button.dataset.direction) === transportDirection
+          && Number(button.dataset.rate) === transportRate;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+        button.disabled = transportLoading;
+      }}
+      document.getElementById('pause').classList.toggle('active', transportPaused);
+      document.getElementById('pause').setAttribute('aria-pressed', String(transportPaused));
+    }}
+    function appendSelectedCameras(params) {{
+      params.set('camera_mode', 'selected');
+      params.delete('camera');
+      for (const camera of cameras) {{
+        if (enabledCameras.has(camera)) params.append('camera', camera);
+      }}
+    }}
+    function releaseCameraVideo(camera) {{
+      const video = document.getElementById(`video-${{camera}}`);
+      const existing = hlsMap.get(camera);
+      if (existing) {{
+        existing.destroy();
+        hlsMap.delete(camera);
+      }}
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    }}
+    function updateCameraToggleUi(camera) {{
+      const button = document.querySelector(`.camera-toggle[data-camera="${{camera}}"]`);
+      const enabled = enabledCameras.has(camera);
+      button.classList.toggle('active', enabled);
+      button.setAttribute('aria-pressed', String(enabled));
+      button.title = `Camera ${{camera}} ${{enabled ? '끄기' : '켜기'}}`;
+      button.setAttribute('aria-label', button.title);
+      button.disabled = cameraToggleLoading;
+      button.closest('.panel').classList.toggle('camera-off', !enabled);
+      if (!enabled) setCameraStatus(camera, '꺼짐');
+    }}
+    function updateAllCameraToggleUi() {{
+      for (const camera of cameras) updateCameraToggleUi(camera);
+    }}
+    function stopReverseTimer() {{
+      if (reverseTimer !== null) {{
+        clearInterval(reverseTimer);
+        reverseTimer = null;
+      }}
+    }}
+    function waitForMediaEvent(video, eventName, timeoutMs = 15000) {{
+      return new Promise((resolve, reject) => {{
+        const timer = setTimeout(() => {{
+          cleanup();
+          reject(new Error(`Camera ${{video.id.slice(-2)}} 원본 영상 로딩 시간 초과`));
+        }}, timeoutMs);
+        const onEvent = () => {{ cleanup(); resolve(); }};
+        const onError = () => {{
+          cleanup();
+          reject(new Error(`Camera ${{video.id.slice(-2)}} 원본 영상을 열 수 없습니다`));
+        }};
+        const cleanup = () => {{
+          clearTimeout(timer);
+          video.removeEventListener(eventName, onEvent);
+          video.removeEventListener('error', onError);
+        }};
+        video.addEventListener(eventName, onEvent, {{ once: true }});
+        video.addEventListener('error', onError, {{ once: true }});
+      }});
+    }}
+    async function fetchTransportSource(timestamp, direction = 'at') {{
+      const params = new URLSearchParams({{
+        timestamp: timestampForApi(timestamp),
+        direction,
+      }});
+      const response = await fetch(`/transport-source?${{params.toString()}}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '배속 원본을 찾지 못했습니다');
+      return data;
+    }}
+    async function loadTransportClip(data) {{
+      simulationStart = new Date(data.clip_start);
+      lastLocation = null;
+      await Promise.all(cameras.map(async (camera) => {{
+        if (!enabledCameras.has(camera)) {{
+          releaseCameraVideo(camera);
+          return;
+        }}
+        const video = document.getElementById(`video-${{camera}}`);
+        const existing = hlsMap.get(camera);
+        if (existing) {{
+          existing.destroy();
+          hlsMap.delete(camera);
+        }}
+        video.pause();
+        video.removeAttribute('crossorigin');
+        video.src = data.urls[camera];
+        video.load();
+        if (video.readyState < 1) await waitForMediaEvent(video, 'loadedmetadata');
+        let target = Number(data.offset_seconds) || 0;
+        if (data.position === 'end') target = Math.max(0, video.duration - 0.15);
+        target = Math.max(0, Math.min(target, Math.max(0, video.duration - 0.05)));
+        if (Math.abs(video.currentTime - target) > 0.05) {{
+          video.currentTime = target;
+          await waitForMediaEvent(video, 'seeked');
+        }}
+      }}));
+      document.getElementById('playback-time').textContent = formatDateTime(currentArchiveTime());
+      applyDirectTransportPlayback();
+    }}
+    async function changeTransportClip(direction) {{
+      if (transportLoading || transportMode !== 'direct' || !simulationStart) return;
+      transportLoading = true;
+      stopReverseTimer();
+      updateTransportButtons();
+      setStatus(direction === 'previous' ? '이전 클립 준비 중' : '다음 클립 준비 중');
+      try {{
+        const data = await fetchTransportSource(simulationStart, direction);
+        await loadTransportClip(data);
+        setStatus(`${{transportDirection < 0 ? '역방향' : '정방향'}} ${{transportRate}}배 재생 중`);
+      }} catch (error) {{
+        transportPaused = true;
+        setStatus(error.message || '배속 클립 전환 실패');
+      }} finally {{
+        transportLoading = false;
+        updateTransportButtons();
+      }}
+    }}
+    function startReverseTimer() {{
+      stopReverseTimer();
+      if (transportMode !== 'direct' || transportDirection >= 0 || transportPaused) return;
+      eachEnabledVideo((video) => video.pause());
+      let previousTick = performance.now();
+      reverseTimer = setInterval(() => {{
+        if (transportLoading) return;
+        const leaderCamera = [...enabledCameras][0];
+        const leader = leaderCamera ? document.getElementById(`video-${{leaderCamera}}`) : null;
+        const now = performance.now();
+        const elapsed = Math.min(0.5, (now - previousTick) / 1000);
+        previousTick = now;
+        if (!leader || leader.seeking || !Number.isFinite(leader.currentTime)) return;
+        const target = leader.currentTime - elapsed * transportRate;
+        if (target <= 0.05) {{
+          stopReverseTimer();
+          changeTransportClip('previous');
+          return;
+        }}
+        eachEnabledVideo((video) => {{
+          if (!video.seeking) video.currentTime = Math.min(target, Math.max(0, video.duration - 0.05));
+        }});
+        updatePlaybackTime();
+      }}, 125);
+    }}
+    function applyDirectTransportPlayback() {{
+      if (transportMode !== 'direct') return;
+      stopReverseTimer();
+      if (transportPaused) {{
+        eachEnabledVideo((video) => video.pause());
+      }} else if (transportDirection > 0) {{
+        eachEnabledVideo((video) => {{
+          video.playbackRate = transportRate;
+          video.play().catch(() => {{}});
+        }});
+      }} else {{
+        eachEnabledVideo((video) => {{
+          video.playbackRate = 1;
+          video.pause();
+        }});
+        startReverseTimer();
+      }}
+      updateTransportButtons();
+    }}
+    async function enterTransportMode(direction, rate) {{
+      const timestamp = currentArchiveTime();
+      if (!timestamp) {{
+        setStatus('먼저 스트림을 시작하세요');
+        return;
+      }}
+      if (transportLoading) return;
+      transportDirection = direction;
+      transportRate = rate;
+      transportPaused = false;
+      if (transportMode === 'direct') {{
+        applyDirectTransportPlayback();
+        setStatus(`${{direction < 0 ? '역방향' : '정방향'}} ${{rate}}배 재생 중`);
+        return;
+      }}
+
+      transportLoading = true;
+      updateTransportButtons();
+      setStatus('배속 원본 준비 중');
+      try {{
+        const data = await fetchTransportSource(timestamp, 'at');
+        await fetch('/transport-stop');
+        transportMode = 'direct';
+        await loadTransportClip(data);
+        setStatus(`${{direction < 0 ? '역방향' : '정방향'}} ${{rate}}배 재생 중`);
+      }} catch (error) {{
+        transportMode = 'hls';
+        transportDirection = 1;
+        transportRate = 1;
+        setStatus(error.message || '배속 재생 준비 실패');
+        await restartAt(timestamp);
+      }} finally {{
+        transportLoading = false;
+        updateTransportButtons();
+      }}
+    }}
+    async function seekDirectTransport(target) {{
+      if (transportLoading) return;
+      transportLoading = true;
+      stopReverseTimer();
+      updateTransportButtons();
+      setStatus('이동 중');
+      try {{
+        const data = await fetchTransportSource(target, 'at');
+        await loadTransportClip(data);
+        setStatus('이동 완료');
+      }} catch (error) {{
+        transportPaused = true;
+        setStatus(error.message || '이동 실패');
+      }} finally {{
+        transportLoading = false;
+        updateTransportButtons();
+      }}
+    }}
+    async function returnToHls() {{
+      const timestamp = currentArchiveTime();
+      if (!timestamp || transportLoading) return;
+      stopReverseTimer();
+      eachVideo((video) => video.pause());
+      transportMode = 'hls';
+      transportDirection = 1;
+      transportRate = 1;
+      transportPaused = false;
+      transportLoading = true;
+      updateTransportButtons();
+      try {{
+        await restartAt(timestamp);
+      }} finally {{
+        transportLoading = false;
+        updateTransportButtons();
+      }}
     }}
     async function fetchSourceLocation(timestamp) {{
       const params = new URLSearchParams({{
@@ -1137,7 +2060,7 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
     setInterval(updatePlaybackTime, 500);
     updatePlaybackTime();
     async function waitForManifest(camera) {{
-      for (let attempt = 0; attempt < 60; attempt += 1) {{
+      for (let attempt = 0; attempt < 120; attempt += 1) {{
         const response = await fetch(`/live_${{camera}}.m3u8?probe=${{Date.now()}}`, {{ cache: 'no-store' }});
         if (response.ok) {{
           const manifest = await response.text();
@@ -1155,6 +2078,8 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
         existing.destroy();
         hlsMap.delete(camera);
       }}
+      video.setAttribute('crossorigin', 'anonymous');
+      video.playbackRate = 1;
       if (video.canPlayType('application/vnd.apple.mpegurl')) {{
         video.src = src;
         setCameraStatus(camera, '네이티브 HLS 재생 중');
@@ -1175,24 +2100,139 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
         if (video) callback(video, camera);
       }}
     }}
+    function eachEnabledVideo(callback) {{
+      for (const camera of cameras) {{
+        if (!enabledCameras.has(camera)) continue;
+        const video = document.getElementById(`video-${{camera}}`);
+        if (video) callback(video, camera);
+      }}
+    }}
+    async function toggleCamera(camera) {{
+      if (cameraToggleLoading || transportLoading) return;
+      const timestamp = currentArchiveTime();
+      const wasEnabled = enabledCameras.has(camera);
+      if (timestamp) lastKnownArchiveTime = new Date(timestamp);
+      if (wasEnabled) {{
+        enabledCameras.delete(camera);
+        releaseCameraVideo(camera);
+      }} else {{
+        enabledCameras.add(camera);
+      }}
+
+      cameraToggleLoading = true;
+      transportLoading = true;
+      updateAllCameraToggleUi();
+      updateTransportButtons();
+      try {{
+        if (!simulationStart) {{
+          setStatus(`Camera ${{camera}} ${{wasEnabled ? '꺼짐' : '켜짐'}}`);
+          return;
+        }}
+        if (transportMode === 'direct') {{
+          stopReverseTimer();
+          if (enabledCameras.size > 0) {{
+            const data = await fetchTransportSource(timestamp || lastKnownArchiveTime, 'at');
+            await loadTransportClip(data);
+          }} else {{
+            eachVideo((video, cameraId) => {{
+              releaseCameraVideo(cameraId);
+              setCameraStatus(cameraId, '꺼짐');
+            }});
+          }}
+          setStatus(`${{enabledCameras.size}}개 스트림 켜짐`);
+        }} else {{
+          await restartAt(timestamp || lastKnownArchiveTime || simulationStart);
+        }}
+      }} catch (error) {{
+        if (wasEnabled) enabledCameras.add(camera);
+        else enabledCameras.delete(camera);
+        setStatus(error.message || '카메라 상태 변경 실패');
+      }} finally {{
+        cameraToggleLoading = false;
+        transportLoading = false;
+        updateAllCameraToggleUi();
+        updateTransportButtons();
+        if (
+          transportMode === 'direct'
+          && transportDirection < 0
+          && !transportPaused
+          && enabledCameras.size > 0
+        ) {{
+          startReverseTimer();
+        }}
+      }}
+    }}
+    for (const button of document.querySelectorAll('.camera-toggle')) {{
+      button.addEventListener('click', () => toggleCamera(button.dataset.camera));
+    }}
+    updateAllCameraToggleUi();
     document.getElementById('play').addEventListener('click', () => {{
-      eachVideo((video) => video.play());
-      setStatus('재생 중');
+      transportPaused = false;
+      if (transportMode === 'direct') {{
+        applyDirectTransportPlayback();
+        setStatus(`${{transportDirection < 0 ? '역방향' : '정방향'}} ${{transportRate}}배 재생 중`);
+      }} else {{
+        eachEnabledVideo((video) => video.play());
+        setStatus('재생 중');
+        updateTransportButtons();
+      }}
     }});
     document.getElementById('pause').addEventListener('click', () => {{
+      transportPaused = true;
+      stopReverseTimer();
       eachVideo((video) => video.pause());
       setStatus('일시 정지됨');
+      updateTransportButtons();
     }});
+    for (const button of document.querySelectorAll('.transport-speed')) {{
+      button.addEventListener('click', () => {{
+        const direction = Number(button.dataset.direction);
+        const rate = Number(button.dataset.rate);
+        if (direction === 1 && rate === 1) {{
+          if (transportMode === 'direct') {{
+            returnToHls();
+          }} else {{
+            transportDirection = 1;
+            transportRate = 1;
+            transportPaused = false;
+            eachEnabledVideo((video) => video.play());
+            setStatus('정상 속도 재생 중');
+            updateTransportButtons();
+          }}
+          return;
+        }}
+        enterTransportMode(direction, rate);
+      }});
+    }}
+    for (const camera of cameras) {{
+      document.getElementById(`video-${{camera}}`).addEventListener('ended', () => {{
+        if (
+          enabledCameras.has(camera)
+          && transportMode === 'direct'
+          && transportDirection > 0
+          && !transportPaused
+        ) {{
+          changeTransportClip('next');
+        }}
+      }});
+    }}
     document.getElementById('locate').addEventListener('click', locateVessel);
     document.getElementById('close-location').addEventListener('click', () => {{
       document.getElementById('location-panel').classList.remove('open');
     }});
     async function attachReadyStreams(data, readyMessage) {{
       simulationStart = new Date(data.start);
+      lastKnownArchiveTime = new Date(simulationStart);
       lastLocation = null;
       document.getElementById('playback-time').textContent = formatDateTime(simulationStart);
       setStatus('플레이리스트 생성 대기 중');
-      const readiness = await Promise.all(cameras.map(async (camera) => [camera, await waitForManifest(camera)]));
+      for (const camera of cameras) {{
+        if (!enabledCameras.has(camera)) releaseCameraVideo(camera);
+        updateCameraToggleUi(camera);
+      }}
+      const readiness = await Promise.all(
+        [...enabledCameras].map(async (camera) => [camera, await waitForManifest(camera)])
+      );
       let readyCount = 0;
       for (const [camera, ready] of readiness) {{
         if (ready) {{
@@ -1202,12 +2242,17 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
           setCameraStatus(camera, 'HLS 플레이리스트를 찾을 수 없습니다');
         }}
       }}
+      if (!transportPaused) eachEnabledVideo((video) => video.play().catch(() => {{}}));
+      updateTransportButtons();
       setStatus(`${{readyCount}}개 스트림 ${{readyMessage}}`);
     }}
     async function restartAt(target) {{
       setStatus('이동 중');
-      for (const camera of cameras) setCameraStatus(camera, '이동 중');
+      for (const camera of cameras) {{
+        setCameraStatus(camera, enabledCameras.has(camera) ? '이동 중' : '꺼짐');
+      }}
       const params = new URLSearchParams({{ timestamp: timestampForApi(target) }});
+      appendSelectedCameras(params);
       const response = await fetch(`/seek?${{params.toString()}}`);
       const data = await response.json();
       if (!response.ok) {{
@@ -1223,19 +2268,105 @@ def render_index(title: str, archive_enabled: bool, archive: ArchiveConfig | Non
           setStatus('먼저 스트림을 시작하세요');
           return;
         }}
-        restartAt(new Date(current.getTime() + Number(button.dataset.seek) * 1000));
+        const target = new Date(current.getTime() + Number(button.dataset.seek) * 1000);
+        if (transportMode === 'direct') {{
+          seekDirectTransport(target);
+        }} else {{
+          restartAt(target);
+        }}
       }});
     }}
     const controls = document.getElementById('controls');
     if (controls) {{
+      const sourcePreset = document.getElementById('source-preset');
+      const baseUrlInput = document.getElementById('archive-base-url');
+      const filePrefixInput = document.getElementById('archive-file-prefix');
+      const timeSuffixInput = document.getElementById('archive-time-suffix');
+      const minuteOffsetInput = document.getElementById('archive-minute-offset');
+      const filenameModeInput = document.getElementById('archive-filename-mode');
+      const clipMinutesInput = document.getElementById('archive-clip-minutes');
+      const clipCountInput = document.getElementById('archive-clip-count');
+      const clipModeInputs = [...document.querySelectorAll('input[name="archive_clip_mode"]')];
+      const minuteSelect = document.getElementById('minute');
+      function applySource(source) {{
+        baseUrlInput.value = source.base_url || '';
+        filePrefixInput.value = source.file_prefix || '';
+        timeSuffixInput.value = source.time_suffix || '16';
+        minuteOffsetInput.value = source.minute_offset || 0;
+        filenameModeInput.value = source.filename_mode || 'fixed';
+        clipMinutesInput.value = source.clip_minutes || 5;
+      }}
+      function applyDefaultSource() {{
+        applySource(DEFAULT_ARCHIVE_SOURCE);
+        clipMinutesInput.value = DEFAULT_ARCHIVE_SOURCE.clip_minutes || 5;
+        clipCountInput.value = DEFAULT_ARCHIVE_SOURCE.clip_count || 288;
+        rebuildMinuteOptions();
+      }}
+      function selectedClipMode() {{
+        return clipModeInputs.find((input) => input.checked)?.value || 'count';
+      }}
+      function updateClipCountState() {{
+        const limited = selectedClipMode() === 'count';
+        clipCountInput.disabled = !limited;
+        clipCountInput.required = limited;
+      }}
+      function rebuildMinuteOptions() {{
+        const clipStep = Math.max(1, Math.min(60, Number(clipMinutesInput.value) || 1));
+        const indexed = filenameModeInput.value === 'indexed';
+        const step = indexed ? 1 : clipStep;
+        const offset = Math.max(0, Math.min(clipStep - 1, Number(minuteOffsetInput.value) || 0));
+        minuteOffsetInput.max = String(clipStep - 1);
+        minuteOffsetInput.value = offset;
+        const previous = minuteSelect.value;
+        minuteSelect.replaceChildren();
+        for (let minute = indexed ? 0 : offset; minute < 60; minute += step) {{
+          const option = document.createElement('option');
+          option.value = String(minute).padStart(2, '0');
+          option.textContent = option.value;
+          minuteSelect.append(option);
+        }}
+        const preserved = [...minuteSelect.options].some((option) => option.value === previous);
+        minuteSelect.value = preserved ? previous : String(indexed ? 0 : offset).padStart(2, '0');
+      }}
+      sourcePreset.addEventListener('change', () => {{
+        if (ARCHIVE_SOURCE_PRESETS[sourcePreset.value]) {{
+          applySource(ARCHIVE_SOURCE_PRESETS[sourcePreset.value]);
+          rebuildMinuteOptions();
+        }} else if (sourcePreset.value === 'default') {{
+          applyDefaultSource();
+        }}
+      }});
+      for (const input of [baseUrlInput, filePrefixInput, timeSuffixInput]) {{
+        input.addEventListener('input', () => {{ sourcePreset.value = 'custom'; }});
+      }}
+      for (const input of [clipMinutesInput, minuteOffsetInput, clipCountInput]) {{
+        input.addEventListener('input', () => {{ sourcePreset.value = 'custom'; }});
+      }}
+      for (const input of clipModeInputs) {{
+        input.addEventListener('change', updateClipCountState);
+      }}
+      clipMinutesInput.addEventListener('input', rebuildMinuteOptions);
+      minuteOffsetInput.addEventListener('input', rebuildMinuteOptions);
+      updateClipCountState();
       controls.addEventListener('submit', async (event) => {{
         event.preventDefault();
-        setStatus('4개 스트림 준비 중');
-        for (const camera of cameras) setCameraStatus(camera, '준비 중');
+        stopReverseTimer();
+        transportMode = 'hls';
+        transportDirection = 1;
+        transportRate = 1;
+        transportPaused = false;
+        updateTransportButtons();
+        rebuildMinuteOptions();
+        setStatus(`${{enabledCameras.size}}개 스트림 준비 중`);
+        for (const camera of cameras) {{
+          setCameraStatus(camera, enabledCameras.has(camera) ? '준비 중' : '꺼짐');
+        }}
         const params = new URLSearchParams(new FormData(controls));
+        appendSelectedCameras(params);
         params.set('time', `${{params.get('hour')}}:${{params.get('minute')}}`);
         params.delete('hour');
         params.delete('minute');
+        params.delete('source_preset');
         const response = await fetch(`/start?${{params.toString()}}`);
         const data = await response.json();
         if (!response.ok) {{
@@ -1257,31 +2388,88 @@ class ArchiveStreamController:
     def __init__(self, config: StreamConfig, archive: ArchiveConfig, workdir: Path, output_dir: Path):
         self.config = config
         self.archive = archive
+        self.current_archive = archive
         self.workdir = workdir
         self.output_dir = output_dir
         self.processes: dict[str, subprocess.Popen[str]] = {}
         self.current: dict[str, object] | None = None
         self.lock = threading.Lock()
 
-    def start(self, date_value: str, time_value: str) -> dict[str, object]:
-        start = parse_archive_start(date_value, time_value, self.archive.clip_minutes)
-        return self.start_at(start)
+    def selected_archive(self) -> ArchiveConfig:
+        with self.lock:
+            return self.current_archive
 
-    def seek(self, timestamp: str) -> dict[str, object]:
-        return self.start_at(parse_archive_timestamp(timestamp))
+    def start(
+        self,
+        date_value: str,
+        time_value: str,
+        archive: ArchiveConfig | None = None,
+        cameras: Iterable[str] | None = None,
+    ) -> dict[str, object]:
+        selected_archive = archive or self.archive
+        if selected_archive.filename_mode == "indexed":
+            start = dt.datetime.strptime(f"{date_value} {time_value}", "%Y-%m-%d %H:%M")
+        else:
+            start = parse_archive_start(
+                date_value,
+                time_value,
+                selected_archive.clip_minutes,
+                selected_archive.minute_offset,
+            )
+        return self.start_at(start, selected_archive, cameras)
 
-    def start_at(self, start: dt.datetime) -> dict[str, object]:
-        clip_start = floor_to_clip_boundary(start, self.archive.clip_minutes)
-        start_offset_seconds = int((start - clip_start).total_seconds())
+    def seek(
+        self,
+        timestamp: str,
+        cameras: Iterable[str] | None = None,
+    ) -> dict[str, object]:
+        return self.start_at(
+            parse_archive_timestamp(timestamp),
+            self.selected_archive(),
+            cameras,
+        )
+
+    def start_at(
+        self,
+        start: dt.datetime,
+        archive: ArchiveConfig | None = None,
+        cameras: Iterable[str] | None = None,
+    ) -> dict[str, object]:
+        selected_archive = archive or self.current_archive
+        selected_cameras = normalize_camera_ids(cameras)
         require_ffmpeg()
+        indexed_timestamps: list[dt.datetime] | None = None
+        if selected_archive.filename_mode == "indexed":
+            indexed_timestamps = resolve_indexed_archive_timestamps(
+                selected_archive,
+                start,
+                None if selected_cameras else 1,
+            )
+            clip_start = indexed_timestamps[0]
+            effective_start = max(start, clip_start)
+            start_offset_seconds = int((effective_start - clip_start).total_seconds())
+        else:
+            clip_start = floor_to_clip_boundary(
+                start,
+                selected_archive.clip_minutes,
+                selected_archive.minute_offset,
+            )
+            effective_start = start
+            start_offset_seconds = int((start - clip_start).total_seconds())
         with self.lock:
             self.stop_locked()
             for path in self.output_dir.glob("*"):
                 if path.is_file():
                     path.unlink()
             streams: dict[str, dict[str, object]] = {}
-            for camera in ("01", "02", "03", "04"):
-                urls = build_archive_urls(self.archive, camera, clip_start)
+            for camera in selected_cameras:
+                if indexed_timestamps is None:
+                    urls = build_archive_urls(selected_archive, camera, clip_start)
+                else:
+                    urls = [
+                        build_archive_url(selected_archive, camera, timestamp)
+                        for timestamp in indexed_timestamps
+                    ]
                 concat_file = write_concat_urls(urls, self.workdir, f"archive_{camera}", start_offset_seconds)
                 command = build_ffmpeg_command(
                     self.config,
@@ -1295,14 +2483,16 @@ class ArchiveStreamController:
                     "playlist": f"/live_{camera}.m3u8",
                 }
             self.current = {
-                "start": start.isoformat(timespec="seconds"),
+                "start": effective_start.isoformat(timespec="seconds"),
                 "clip_start": clip_start.isoformat(timespec="seconds"),
                 "start_offset_seconds": start_offset_seconds,
-                "cameras": ["01", "02", "03", "04"],
+                "cameras": list(selected_cameras),
                 "streams": streams,
-                "clip_count": self.archive.clip_count,
+                "clip_count": selected_archive.clip_count,
+                "source": archive_config_to_dict(selected_archive),
                 "started_at": time.time(),
             }
+            self.current_archive = selected_archive
             return dict(self.current)
 
     def stop_locked(self) -> None:
@@ -1327,6 +2517,7 @@ class ArchiveStreamController:
             return {
                 "mode": "archive",
                 "current": self.current,
+                "source": archive_config_to_dict(self.current_archive),
                 "ffmpeg_running": any(process.poll() is None for process in processes.values()),
                 "ffmpeg": {
                     camera: {
@@ -1348,6 +2539,20 @@ class StreamHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/static/hls.min.js":
+            if not HLS_JS_PATH.is_file():
+                self.send_response(302)
+                self.send_header("Location", HLS_JS_CDN_URL)
+                self.end_headers()
+                return
+            body = HLS_JS_PATH.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if parsed.path in {"/", "/index.html"}:
             body = render_index(
                 self.server.title,  # type: ignore[attr-defined]
@@ -1364,9 +2569,20 @@ class StreamHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/start":
             query = parse_qs(parsed.query)
             try:
+                selected_cameras = (
+                    query.get("camera", [])
+                    if query.get("camera_mode", [""])[0] == "selected"
+                    else None
+                )
+                archive = archive_config_from_query(
+                    query,
+                    self.server.archive_config,  # type: ignore[attr-defined]
+                )
                 result = self.server.controller.start(  # type: ignore[attr-defined]
                     query.get("date", [""])[0],
                     query.get("time", [""])[0],
+                    archive,
+                    selected_cameras,
                 )
                 body = json.dumps(result, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
@@ -1382,10 +2598,49 @@ class StreamHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/seek":
             query = parse_qs(parsed.query)
             try:
+                selected_cameras = (
+                    query.get("camera", [])
+                    if query.get("camera_mode", [""])[0] == "selected"
+                    else None
+                )
                 result = self.server.controller.seek(  # type: ignore[attr-defined]
                     query.get("timestamp", [""])[0],
+                    selected_cameras,
                 )
                 body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+            except Exception as exc:
+                body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/transport-source":
+            query = parse_qs(parsed.query)
+            try:
+                result = resolve_transport_source(
+                    self.server.controller.selected_archive(),  # type: ignore[attr-defined]
+                    parse_archive_timestamp(query.get("timestamp", [""])[0]),
+                    query.get("direction", ["at"])[0],
+                )
+                body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+            except Exception as exc:
+                body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/transport-stop":
+            try:
+                self.server.controller.stop()  # type: ignore[attr-defined]
+                body = json.dumps({"stopped": True}).encode("utf-8")
                 self.send_response(200)
             except Exception as exc:
                 body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
@@ -1400,7 +2655,7 @@ class StreamHandler(SimpleHTTPRequestHandler):
             query = parse_qs(parsed.query)
             try:
                 body = extract_source_frame(
-                    self.server.archive_config,  # type: ignore[attr-defined]
+                    self.server.controller.selected_archive(),  # type: ignore[attr-defined]
                     query.get("camera", [""])[0],
                     parse_archive_timestamp(query.get("timestamp", [""])[0]),
                 )
@@ -1419,7 +2674,7 @@ class StreamHandler(SimpleHTTPRequestHandler):
             query = parse_qs(parsed.query)
             try:
                 result = read_source_location(
-                    self.server.archive_config,  # type: ignore[attr-defined]
+                    self.server.controller.selected_archive(),  # type: ignore[attr-defined]
                     parse_archive_timestamp(query.get("timestamp", [""])[0]),
                 )
                 body = json.dumps(result, ensure_ascii=False).encode("utf-8")
@@ -1626,8 +2881,8 @@ def parse_args(argv: list[str]) -> StreamConfig:
     parser.add_argument("--dry-run", action="store_true", help="Print discovered files and FFmpeg command")
     parser.add_argument(
         "--archive-base-url",
-        default="http://10.2.10.158:8041/media/lake_win/2026_decrypted",
-        help="Remote archive base URL, ending at the year directory",
+        default=ARCHIVE_SOURCE_PRESETS[DEFAULT_ARCHIVE_SOURCE_KEY]["base_url"],
+        help="Remote archive base URL, ending at media source root or a year_decrypted directory",
     )
     parser.add_argument("--archive-file-prefix", default="JJR-102283_stream", help="Archive file prefix")
     parser.add_argument("--archive-time-suffix", default="16", help="Fixed seconds suffix in HHMMSS")
